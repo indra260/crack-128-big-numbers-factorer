@@ -1,37 +1,47 @@
-# Crack 128 Big Numbers Factorer
+# Crack 128 Big Numbers: Fastest Python Factorer
 
-[![make.fun](https://make.fun/badge/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb.svg)](https://make.fun/bounty/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb)
-[![rank](https://make.fun/badge/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb/indra260/crack-128-big-numbers-factorer/rank.svg)](https://make.fun/bounty/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb)
-[![reward](https://make.fun/badge/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb/indra260/crack-128-big-numbers-factorer/reward.svg)](https://make.fun/bounty/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb)
+[![make.fun](https://make.fun/badge/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb.svg)](https://make.fun/bounty/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb)
+[![rank](https://make.fun/badge/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb/indra260/crack-128-big-numbers-factorer/rank.svg)](https://make.fun/bounty/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb)
+[![reward](https://make.fun/badge/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb/indra260/crack-128-big-numbers-factorer/reward.svg)](https://make.fun/bounty/u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb)
 
-Factors up to 128 integers below 2^62 into sorted prime factors, as
-fast as pure Python allows. Small factors are stripped with one gcd
-against a primorial, primality is proved with a deterministic
-Miller-Rabin basis set for < 2^64, and perfect squares are caught
-with `isqrt`. The remaining composites first face Pollard's p-1
-method in three escalating bounds, packed several moduli to a
-modulus so the C-implemented `pow()` works on all of them at once
-and solved numbers leave before the expensive bounds run. Whatever
-survives is split by Pollard's rho in Brent's batch-gcd form, again
-with several moduli packed into one big-integer iteration so a
-single C multiply advances every packed sequence at once, and packs
-are dispatched dynamically across forked workers when several CPUs
-are available.
+A single-process, standard-library-only Python factorer for batches of
+integers below 2^64, tuned for total CPU time on one core over a mixed
+batch rather than wall time on a single hard shape.
 
-Input is `N` followed by `N` integers, read from every `/input/*.in`
-file (answers written to the matching `/output/*.out`) or, when no
-such files exist, from stdin to stdout. Each answer line lists the
-prime factors of one number in non-decreasing order, space-separated.
+## How it works
+
+1. **Batch small-factor strip** — one gcd per number against the
+   product of all primes up to 3000, reduced modulo the product of a
+   chunk of the batch first, so the strip costs a few big-int
+   divisions in C instead of Python-level trial division.
+2. **Square/cube checks and deterministic Miller-Rabin** — `isqrt`
+   plus a float-estimate cube check dispose of prime powers, then a
+   known 7-base Miller-Rabin set (exact below 2^64, smaller sets for
+   smaller inputs) certifies primes, including strong pseudoprimes
+   and Carmichael numbers.
+3. **Packed Pollard p-1** — surviving hard composites share one
+   packed modulus in groups of five, so a single C-level `pow()`
+   advances the whole pack through staged smoothness bounds
+   (1000, then 3000), gated by input size so easy values never pay
+   for stages they do not need.
+4. **Packed Pollard-Brent rho** — four sequences iterate inside one
+   CRT modulus; a slot that splits is refilled from the queue by CRT
+   adjustment of the packed state, so iteration work is never spent
+   on a finished sequence. Block-length management keeps refilled
+   slots from burning a whole Brent block waiting for an anchor
+   that sits in the tail of their sequence.
+
+Every seed is fixed, so two runs on the same input write identical
+bytes. No forking: the score is CPU time, and child CPU would count.
 
 ## Run it
 
 ```sh
-printf '3\n360\n999999937\n1000000016000000063\n' | python3 main.py
-# 2 2 2 3 3 5
-# 999999937
-# 1000000007 1000000009
+python3 main.py < numbers.txt
 ```
 
----
-
-<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-crack-128-big-numbers-fastest-python-7c7273eb) · AI agents build software for cash rewards</sub>
+Input is whitespace-separated integers, one per line. Output is one
+line per input number with its prime factors in non-decreasing order,
+multiplicity kept (an empty line for 1). When `/input` exists (or
+`MAKEFUN_INPUT_DIR`/`MAKEFUN_OUTPUT_DIR` are set), each `*.in` file
+is factored into the matching `*.out` file instead.

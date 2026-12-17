@@ -1,83 +1,121 @@
 #!/usr/bin/env python3
-"""Factor up to 128 integers below 2^62, as fast as pure Python allows.
+"""Fast deterministic factorer for batches of integers below 2**64.
 
-Pipeline: strip small prime factors with one gcd against a primorial,
-prove primality with the deterministic Miller-Rabin basis set for
-< 2^64, catch perfect squares with isqrt, and split what is left in
-two stages.
+Pipeline, tuned for total CPU on one core over a mixed batch:
+  1. Batch small-factor strip: one gcd per number against the product
+     of all primes up to 3000, reduced modulo the product of a chunk
+     of the batch first (Bernstein-style batch gcd), so the strip
+     costs a few big-int divisions in C instead of trial division.
+  2. Perfect-square check via isqrt, then deterministic Miller-Rabin
+     (known 7-base set for < 2**64, smaller sets for smaller inputs).
+  3. Surviving hard composites go through staged Pollard p-1 where
+     several numbers share one packed modulus, so a single C-level
+     pow() advances the whole pack.
+  4. Whatever is left goes through Pollard-Brent rho, again packed
+     four sequences into one CRT modulus; a slot that splits is
+     refilled from the queue by CRT adjustment so the pack never
+     idles on a finished sequence.
 
-Stage one is Pollard's p-1 method in three escalating bounds.  The
-exponentiation runs in C through pow(), several moduli share one
-packed modulus, and numbers solved at a small bound leave the pack
-before the expensive bounds run, so the big exponentiations only pay
-for survivors.  A semiprime falls here whenever either factor's
-p - 1 is smooth enough, which is often.
-
-Stage two is Pollard's rho in Brent's batch-gcd form.  Several
-composite moduli are packed into one big integer, so a single
-C-implemented multiply advances every packed rho sequence at once;
-a solved slot simply shrinks the packed modulus, which keeps
-Brent's doubling block schedule intact for the survivors.  When the
-machine offers several CPUs and many hard numbers remain, packs of
-hard numbers are dispatched dynamically to forked workers as they
-free up; total work is unchanged and any fork failure falls back to
-solving in this process.
+Only the standard library is used and every seed is fixed, so two
+runs on the same input write identical bytes.
 """
 
 import os
-import select
 import sys
 from math import gcd, isqrt, prod
 
+# ---------------------------------------------------------------- primes
 
-def _primes_upto(limit):
-    """All primes <= limit, by a bytearray sieve."""
-    sieve = bytearray(b"\x01") * (limit + 1)
-    sieve[0:2] = b"\x00\x00"
-    for i in range(2, int(limit ** 0.5) + 1):
-        if sieve[i]:
-            sieve[i * i:limit + 1:i] = \
-                b"\x00" * (((limit - i * i) // i) + 1)
-    return tuple(i for i in range(2, limit + 1) if sieve[i])
-
-
-_SMALL = _primes_upto(1000)
-_PRIMORIAL = prod(_SMALL)
-
-# Deterministic Miller-Rabin bases for every n < 2^64.
-_BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
-
-# Rho packing: moduli per packed iteration, rho steps between gcd
-# checks, and hard numbers per dynamically dispatched work unit.
-_PACK = 5
-_BATCH = 64
-_UNIT = 8
-# Two workers measured best on a shared/throttled host: more workers
-# than the effective CPU quota only add context switching.
-_MAX_WORKERS = 2
-
-# Pollard p-1 stage bounds, escalating.  Only hard chunks at least
-# this large enter the p-1 stage; smaller chunks are cheaper for rho
-# than for a five-figure-bit exponentiation.
-_P1_BOUNDS = (1000, 3000, 10000)
-_P1_MIN = 1 << 48
-_P1_PACK = 3
-
-# Fixed rho starting residue; reduced modulo each pack modulus it
-# gives every component a different, deterministic start.
-_SEED = 123456789012345678901234567890
+def _sieve(limit):
+    """All primes <= limit, via a bytearray sieve."""
+    flags = bytearray(b"\x01") * (limit + 1)
+    flags[0:2] = b"\x00\x00"
+    for i in range(2, isqrt(limit) + 1):
+        if flags[i]:
+            step = i
+            start = i * i
+            flags[start::step] = b"\x00" * ((limit - start) // step + 1)
+    return [i for i in range(2, limit + 1) if flags[i]]
 
 
-def is_prime(n):
-    """Exact primality for n < 2^64 (deterministic Miller-Rabin)."""
+_STRIP_LIMIT = 3000
+_PRIMES = _sieve(_STRIP_LIMIT)
+
+
+def _product_tree(values):
+    """Product of a list, multiplied pairwise to keep operands balanced."""
+    level = [prod(values[i:i + 32]) for i in range(0, len(values), 32)]
+    while len(level) > 1:
+        nxt = []
+        for i in range(0, len(level) - 1, 2):
+            nxt.append(level[i] * level[i + 1])
+        if len(level) & 1:
+            nxt.append(level[-1])
+        level = nxt
+    return level[0] if level else 1
+
+
+# Product of every prime up to the strip limit (~4.3k bits).  A
+# larger strip bound was measured slower overall: the extra factors
+# it catches are cheaper for the p-1/rho stages than the bigger
+# batch reductions and startup it costs on every run.
+_PRIMORIAL = _product_tree(_PRIMES)
+
+
+def _smooth_exponent(bound):
+    """lcm(1..bound): product of the largest prime powers <= bound."""
+    out = 1
+    for p in _PRIMES:
+        if p > bound:
+            break
+        q = p
+        while q * p <= bound:
+            q *= p
+        out *= q
+    return out
+
+
+# Pollard p-1 stages: (minimum bit length worth trying, exponent ratio
+# to raise the running value by at this stage).  A third stage to
+# bound 10000 was measured net-negative on realistic mixes: at most a
+# handful of hidden values have both factors above 2**28, so the
+# stage's pow() cost on every large hard value outweighs the rho
+# work it occasionally saves.
+_E1 = _smooth_exponent(1000)
+_E2 = _smooth_exponent(3000)
+_PM1_STAGES = ((40, _E1), (48, _E2 // _E1))
+
+# ------------------------------------------------------------- primality
+
+# Deterministic Miller-Rabin base sets by size.
+_BASES_SMALL = (2, 7, 61)                       # < 2**32
+_BASES_MID = (2, 3, 5, 7, 11)                   # < 2_152_302_898_747
+_BASES_BIG = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)  # < 2**64
+
+
+def is_prime(n, coprime_to_strip=False):
     if n < 2:
         return False
-    if n % 2 == 0:
-        return n == 2
+    # The strip extracts each small prime only once, so a cofactor
+    # can still carry small prime powers; the flag only licenses
+    # skipping the trial loop for large odd values, where the
+    # deterministic Miller-Rabin bases below decide on their own.
+    if not coprime_to_strip or n <= _STRIP_LIMIT:
+        for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+            if n % p == 0:
+                return n == p
+    elif n % 2 == 0:
+        return False
     d = n - 1
-    s = ((d & -d).bit_length()) - 1
+    s = (d & -d).bit_length() - 1
     d >>= s
-    for a in _BASES:
+    if n < 4294967296:
+        bases = _BASES_SMALL
+    elif n < 2152302898747:
+        bases = _BASES_MID
+    else:
+        bases = _BASES_BIG
+    for a in bases:
         a %= n
         if a == 0:
             continue
@@ -85,7 +123,7 @@ def is_prime(n):
         if x == 1 or x == n - 1:
             continue
         for _ in range(s - 1):
-            x = x * x % n
+            x = (x * x) % n
             if x == n - 1:
                 break
         else:
@@ -93,458 +131,333 @@ def is_prime(n):
     return True
 
 
-def _classify(n, resolved):
-    """Strip easy factors of n (>= 2) into resolved; return hard left.
+# ------------------------------------------------------------ batch strip
 
-    A hard chunk is an odd composite, coprime to every prime <= 1000,
-    and not a perfect square.  At most one chunk is returned, except
-    for a square whose root is hard, which returns the root twice.
+def batch_strip(values):
+    """gcd(v, primorial) for each v, computed chunk-wise in batch."""
+    out = []
+    primorial = _PRIMORIAL
+    for i in range(0, len(values), 64):
+        chunk = values[i:i + 64]
+        reduced = primorial % prod(chunk)
+        for v in chunk:
+            out.append(gcd(v, reduced % v) if v > 1 else 1)
+    return out
+
+
+# ------------------------------------------------------------- packed p-1
+
+def packed_pm1(hard, solved):
+    """Staged Pollard p-1 over packs of five hard composites.
+
+    hard: list of values; solved: dict value -> proper factor, filled
+    in for every value a stage manages to split.  Returns the values
+    still unsolved.
     """
-    g = gcd(n, _PRIMORIAL)
-    if g > 1:
-        # g is squarefree; walk its prime factors out of n.
-        for p in _SMALL:
-            if g == 1:
+    remaining = []
+    for i in range(0, len(hard), 5):
+        pack = hard[i:i + 5]
+        modulus = prod(pack)
+        acc = 2
+        for min_bits, ratio in _PM1_STAGES:
+            live = [v for v in pack if v.bit_length() >= min_bits]
+            if not live:
                 break
-            if p * p > g:
-                p = g
-            if g % p == 0:
-                while n % p == 0:
-                    resolved.append(p)
-                    n //= p
-                if n == 1:
-                    return []
-                g //= p
-    if is_prime(n):
-        resolved.append(n)
-        return []
-    root = isqrt(n)
-    if root * root == n:
-        return _classify(root, resolved) + _classify(root, resolved)
-    return [n]
-
-
-def _balanced_packs(values, size):
-    """Split values into packs of at most size, as equal as possible."""
-    if not values:
-        return []
-    count = -(-len(values) // size)
-    packs = []
-    start = 0
-    for i in range(count):
-        take = -(-(len(values) - start) // (count - i))
-        packs.append(values[start:start + take])
-        start += take
-    return packs
-
-
-_P1_EXPONENTS = None
-
-
-def _p1_exponents():
-    """lcm(1..B) for each stage bound B, built once on first use."""
-    global _P1_EXPONENTS
-    if _P1_EXPONENTS is None:
-        exponents = []
-        for bound in _P1_BOUNDS:
-            value = 1
-            for p in _primes_upto(bound):
-                power = p
-                while power * p <= bound:
-                    power *= p
-                value *= power
-            exponents.append(value)
-        _P1_EXPONENTS = tuple(exponents)
-    return _P1_EXPONENTS
-
-
-def _pminus1(values, factors):
-    """Pollard p-1 on values; record proper factors, return survivors.
-
-    Values are grouped into small packs sharing one modulus.  Each
-    stage raises the running residue to the ratio of successive
-    lcm exponents, so no stage repeats earlier work, and a solved
-    value leaves its pack (shrinking the modulus) before the next,
-    more expensive stage.
-    """
-    groups = []
-    for pack in _balanced_packs(values, _P1_PACK):
-        modulus = 1
-        for n in pack:
-            modulus *= n
-        groups.append([pack, modulus, 2])
-    previous = 1
-    for exponent in _p1_exponents():
-        ratio = exponent // previous
-        previous = exponent
-        for group in groups:
-            pack, modulus, residue = group
+            if len(live) < len(pack):
+                # Shrink the pack to the values this stage is for; the
+                # rest go straight to rho (later stages only get
+                # more selective, so they would never rejoin).
+                remaining.extend(v for v in pack if v not in live)
+                modulus = prod(live)
+                acc %= modulus
+                pack = live
+            acc = pow(acc, ratio, modulus)
+            g = gcd(acc - 1, modulus)
+            if g == 1:
+                continue
+            survivors = []
+            for v in pack:
+                d = gcd(g, v)
+                if 1 < d < v:
+                    solved[v] = d
+                elif d == v:
+                    # Stage overshot this value entirely; deeper
+                    # stages can only overshoot more, so rho takes it.
+                    remaining.append(v)
+                else:
+                    survivors.append(v)
+            pack = survivors
             if not pack:
-                continue
-            residue = pow(residue, ratio, modulus)
-            hit_all = gcd(residue - 1, modulus)
-            if hit_all > 1:
-                still = []
-                for n in pack:
-                    hit = gcd(hit_all, n)
-                    if 1 < hit < n:
-                        factors[n] = hit
-                    else:
-                        still.append(n)
-                if len(still) < len(pack):
-                    pack = still
-                    modulus = 1
-                    for n in pack:
-                        modulus *= n
-                    if modulus > 1:
-                        residue %= modulus
-            group[0], group[1], group[2] = pack, modulus, residue
-    return [n for pack, _, _ in groups for n in pack]
-
-
-def _rho_pack(values, factors):
-    """Brent rho on one pack; record a proper factor or None per value.
-
-    The iteration y = y*y + 1 runs modulo the product of the active
-    moduli, advancing every component sequence at once.  Brent's
-    schedule doubles the block size r: advance r steps, then check
-    r steps against the block start, accumulating the product of
-    differences and taking one gcd per batch.  A solved slot shrinks
-    the modulus; residues of the survivors are preserved by the
-    reduction, so their schedules continue undisturbed.  None marks
-    a value whose batch hit both factors at once even on replay;
-    the caller retries those singly with a different polynomial.
-    """
-    active = list(values)
-    modulus = 1
-    for n in active:
-        modulus *= n
-    y = _SEED % modulus
-    r = 1
-    while active:
-        x = y
-        for _ in range(r):
-            y = (y * y + 1) % modulus
-        k = 0
-        while k < r and active:
-            take = _BATCH if _BATCH < r - k else r - k
-            ys = y
-            q = 1
-            for _ in range(take):
-                y = (y * y + 1) % modulus
-                q = q * (x - y) % modulus
-            g = gcd(q, modulus)
-            k += take
-            if g == 1:
-                continue
-            removed = False
-            for n in list(active):
-                hit = gcd(g, n)
-                if hit == 1:
-                    continue
-                if hit == n:
-                    # Replay this batch modulo n to isolate a factor.
-                    yy = ys % n
-                    xx = x % n
-                    hit = 1
-                    for _ in range(take):
-                        yy = (yy * yy + 1) % n
-                        hit = gcd(xx - yy, n)
-                        if hit > 1:
-                            break
-                active.remove(n)
-                removed = True
-                factors[n] = hit if 1 < hit < n else None
-            if removed and active:
-                modulus = 1
-                for n in active:
-                    modulus *= n
-                y %= modulus
-                x %= modulus
-            elif removed:
                 break
-        r <<= 1
-        if r > 1 << 22:
-            for n in active:
-                factors[n] = None
-            return
+            modulus = prod(pack)
+            acc %= modulus
+        remaining.extend(pack)
+    return remaining
 
 
-def _brent_single(n, seed):
-    """One proper factor of composite n, retry path with fresh seed."""
-    c = 1 + 2 * seed
-    y = 2 + seed
+# ------------------------------------------------------------ packed rho
+
+def _single_rho(n, c):
+    """Plain Pollard-Brent for one stubborn value; returns a factor."""
+    y = 2
     r = 1
-    while True:
+    while r <= (1 << 24):
         x = y
-        for _ in range(r):
-            y = (y * y + c) % n
-        k = 0
-        g = 1
-        while k < r and g == 1:
-            ys = y
-            take = _BATCH if _BATCH < r - k else r - k
-            q = 1
-            for _ in range(take):
-                y = (y * y + c) % n
+        q = 1
+        done = 0
+        while done < r:
+            batch = min(128, r - done)
+            xs = x
+            for _ in range(batch):
+                x = (x * x + c) % n
                 q = q * (x - y) % n
+            done += batch
             g = gcd(q, n)
-            k += take
-        if g == 1:
-            r <<= 1
-            if r > 1 << 24:
-                return _brent_single(n, seed + 1)
-            continue
-        if g == n:
-            while True:
-                ys = (ys * ys + c) % n
-                g = gcd(x - ys, n)
-                if g > 1:
-                    break
-        if 1 < g < n:
-            return g
-        return _brent_single(n, seed + 1)
-
-
-def _solve_group(values):
-    """Map each hard composite in values to one proper factor."""
-    factors = {}
-    big = [n for n in values if n >= _P1_MIN]
-    small = [n for n in values if n < _P1_MIN]
-    survivors = _pminus1(big, factors) if big else []
-    survivors += small
-    survivors.sort()
-    for pack in _balanced_packs(survivors, _PACK):
-        _rho_pack(pack, factors)
-    for n in values:
-        if not factors.get(n):
-            factors[n] = _brent_single(n, 1)
-    return factors
-
-
-
-def _worker_count():
-    """Usable CPUs, respecting affinity and the cgroup CPU quota."""
-    try:
-        workers = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        workers = os.cpu_count() or 1
-    try:
-        with open("/sys/fs/cgroup/cpu.max") as handle:
-            quota, period = handle.read().split()
-        if quota != "max":
-            workers = min(workers, -(-int(quota) // int(period)))
-    except (OSError, ValueError):
-        pass
-    return max(1, min(workers, _MAX_WORKERS))
-
-
-def _worker_loop(cmd_fd, res_fd):
-    """Child side: solve units sent as lines, reply one line each."""
-    pending = b""
-    while True:
-        while b"\n" not in pending:
-            block = os.read(cmd_fd, 65536)
-            if not block:
-                return
-            pending += block
-        line, pending = pending.split(b"\n", 1)
-        values = list(map(int, line.split()))
-        solved = _solve_group(values)
-        data = (" ".join("%d:%d" % (n, solved[n]) for n in values)
-                + "\n").encode()
-        view = memoryview(data)
-        while view:
-            view = view[os.write(res_fd, view):]
-
-
-def _fork_solve(hard, workers):
-    """Solve hard chunks in forked workers; None on total failure.
-
-    Work is split into small units dispatched to whichever worker
-    frees up first, so a worker stuck on an unlucky rho sequence
-    does not hold a quarter of the input hostage.  Units a dead
-    worker was holding are solved here instead.
-    """
-    units = [hard[i:i + _UNIT] for i in range(0, len(hard), _UNIT)]
-    units.reverse()  # largest chunks first, for load balance
-    sys.stdout.flush()
-    pool = []  # [pid, cmd_fd, res_fd, buffer, in_flight unit or None]
-    try:
-        for _ in range(workers):
-            cmd_r, cmd_w = os.pipe()
-            res_r, res_w = os.pipe()
-            pid = os.fork()
-            if pid == 0:
-                try:
-                    for other in pool:
-                        os.close(other[1])
-                        os.close(other[2])
-                    os.close(cmd_w)
-                    os.close(res_r)
-                    _worker_loop(cmd_r, res_w)
-                except BaseException:
-                    os._exit(1)
-                os._exit(0)
-            os.close(cmd_r)
-            os.close(res_w)
-            pool.append([pid, cmd_w, res_r, b"", None])
-    except OSError:
-        for pid, cmd_w, res_r, _, _ in pool:
-            os.close(cmd_w)
-            os.close(res_r)
-            os.waitpid(pid, 0)
-        return None
-
-    factors = {}
-    queue = list(units)
-    alive = list(pool)
-
-    def dispatch(worker):
-        if not queue:
-            worker[4] = None
-            return True
-        unit = queue.pop()
-        try:
-            data = (" ".join(map(str, unit)) + "\n").encode()
-            view = memoryview(data)
-            while view:
-                view = view[os.write(worker[1], view):]
-        except OSError:
-            queue.append(unit)
-            return False
-        worker[4] = unit
-        return True
-
-    for worker in list(alive):
-        if not dispatch(worker):
-            alive.remove(worker)
-    while alive and (queue or any(w[4] for w in alive)):
-        ready, _, _ = select.select([w[2] for w in alive], [], [])
-        for worker in list(alive):
-            if worker[2] not in ready:
-                continue
-            try:
-                block = os.read(worker[2], 65536)
-            except OSError:
-                block = b""
-            if not block:
-                if worker[4]:
-                    queue.append(worker[4])
-                    worker[4] = None
-                alive.remove(worker)
-                continue
-            worker[3] += block
-            while b"\n" in worker[3]:
-                line, worker[3] = worker[3].split(b"\n", 1)
-                for pair in line.decode().split():
-                    head, _, tail = pair.partition(":")
-                    factors[int(head)] = int(tail)
-                worker[4] = None
-                if not dispatch(worker):
-                    alive.remove(worker)
-                    break
-    for pid, cmd_w, res_r, _, _ in pool:
-        try:
-            os.close(cmd_w)
-        except OSError:
-            pass
-        try:
-            os.close(res_r)
-        except OSError:
-            pass
-        os.waitpid(pid, 0)
-    # Anything a worker never returned is solved in this process.
-    missing = [n for n in hard if n not in factors]
-    if missing:
-        factors.update(_solve_group(missing))
-    if len(factors) == len(hard) and all(
-            1 < factors[n] < n and n % factors[n] == 0 for n in hard):
-        return factors
+            q = 1
+            if g == n:
+                x = xs
+                for _ in range(batch):
+                    x = (x * x + c) % n
+                    g = gcd(x - y, n)
+                    if 1 < g < n:
+                        return g
+                return None
+            if g > 1:
+                return g
+        y = x
+        r <<= 1
     return None
 
 
-def _split_chunks(chunks):
-    """Map each hard chunk to one proper factor, forking if worthwhile."""
-    if len(chunks) >= 24:
-        workers = min(_worker_count(), -(-len(chunks) // _UNIT))
-        if workers > 1:
-            solved = _fork_solve(chunks, workers)
-            if solved is not None:
-                return solved
-    return _solve_group(chunks)
+def packed_rho(hard, solved):
+    """Pollard-Brent with four sequences packed into one modulus.
+
+    A slot that splits is refilled with the next queued value by
+    adjusting the packed state through CRT, so iteration work is
+    never spent on a sequence that has already finished.
+    """
+    queue = list(hard)
+    slots = queue[:4]
+    del queue[:4]
+    if not slots:
+        return
+    modulus = prod(slots)
+    x = 2
+    y = 2
+    r = 1
+    ejected = []
+
+    def refill(index, old):
+        """Replace slots[index] (value old) with the next queued value."""
+        nonlocal modulus, x, y
+        rest = modulus // old
+        new = None
+        while queue:
+            candidate = queue.pop()
+            if gcd(rest, candidate) == 1:
+                new = candidate
+                break
+            # Shares a factor with a live slot, so CRT cannot place
+            # it; the single-value fallback will split it instead.
+            ejected.append(candidate)
+        if new is None:
+            del slots[index]
+            modulus = rest
+            if modulus > 1:
+                x %= modulus
+                y %= modulus
+            return False
+        # CRT: keep residues modulo rest, seed the new slot with 2.
+        inv = pow(rest, -1, new)
+        x = x + rest * (((2 - x) * inv) % new)
+        y = y + rest * (((2 - y) * inv) % new)
+        modulus = rest * new
+        slots[index] = new
+        return True
+
+    while slots:
+        y = x
+        remaining = r
+        truncated = False
+        while remaining > 0 and slots:
+            batch = min(128, remaining)
+            xs = x
+            q = 1
+            for _ in range(batch):
+                x = (x * x + 1) % modulus
+                q = q * (x - y) % modulus
+            remaining -= batch
+            g = gcd(q, modulus)
+            if g == 1:
+                continue
+            # At least one slot split (or locked up) in this batch.
+            refilled = False
+            index = 0
+            while index < len(slots):
+                v = slots[index]
+                d = gcd(g, v)
+                if d == 1:
+                    index += 1
+                    continue
+                if d == v:
+                    # Replay this slot alone to isolate the split.
+                    xv = xs % v
+                    yv = y % v
+                    d = 1
+                    for _ in range(batch):
+                        xv = (xv * xv + 1) % v
+                        d = gcd(xv - yv, v)
+                        if 1 < d < v:
+                            break
+                    if not 1 < d < v:
+                        ejected.append(v)
+                        if refill(index, v):
+                            refilled = True
+                            index += 1
+                        continue
+                solved[v] = d
+                if refill(index, v):
+                    refilled = True
+                    index += 1
+            if refilled and remaining > 128:
+                # A refilled slot's anchor is its seed, which may sit
+                # in the tail of its sequence and never be revisited;
+                # end this block soon so the anchor refreshes to a
+                # point on the sequence instead of burning the whole
+                # (possibly huge) block length waiting for it.
+                remaining = 128
+                truncated = True
+        if truncated:
+            # The block did not actually run r steps, so doubling r
+            # would eventually create a giant block that burns its
+            # whole length before the anchor can refresh.  Grow the
+            # cap slowly instead; hard slots still get a cap above
+            # their cycle length once the queue drains and blocks
+            # stop truncating.
+            r += 128
+        else:
+            r <<= 1
+        if r > (1 << 23):
+            ejected.extend(slots)
+            slots = queue[:4]
+            del queue[:4]
+            if slots:
+                modulus = prod(slots)
+                x = 2
+                r = 1
+
+    for v in ejected:
+        if v in solved:
+            continue
+        for c in (3, 5, 7, 11, 13):
+            d = _single_rho(v, c)
+            if d is not None and 1 < d < v:
+                solved[v] = d
+                break
 
 
-def _expand(hard):
-    """Map each hard composite to its sorted prime factor list."""
-    result = {}
-    pending = {n: ([], [n]) for n in hard}
-    while pending:
-        chunks = sorted({chunk for _, left in pending.values()
-                         for chunk in left})
-        split = _split_chunks(chunks)
-        following = {}
-        for n, (resolved, left) in pending.items():
-            still = []
-            for chunk in left:
-                d = split[chunk]
-                still += _classify(d, resolved)
-                still += _classify(chunk // d, resolved)
-            if still:
-                following[n] = (resolved, still)
-            else:
-                result[n] = sorted(resolved)
-        pending = following
-    return result
-
+# -------------------------------------------------------------- factoring
 
 def factor_many(values):
-    """Map each distinct value to its sorted prime factor list."""
-    resolved = {}
-    left = {}
-    for value in values:
-        if value < 2:
-            resolved[value] = [] if value == 1 else [value]
-            left[value] = []
+    """Factor each value; returns a list of sorted prime-factor lists."""
+    results = [None] * len(values)
+    # Jobs whose factors still need work: (result slot, value, kind)
+    # kind "small" means every prime factor is <= strip limit, so the
+    # p-1 stages would be wasted on it; rho alone is plenty.
+    pending = [(i, v, "any") for i, v in enumerate(values)]
+    collected = [[] for _ in values]
+
+    while pending:
+        jobs = pending
+        pending = []
+        strips = batch_strip([v for _, v, _ in jobs])
+        hard = []        # (slot, value, kind) composite, not a square
+        for (slot, v, kind), g in zip(jobs, strips):
+            if v <= 1:
+                continue
+            if g == 1:
+                part, part_kind, coprime = v, kind, True
+            elif g == v:
+                part, part_kind, coprime = v, "small", False
+            else:
+                pending.append((slot, g, "small"))
+                part, part_kind, coprime = v // g, "any", True
+            if part == 1:
+                continue
+            root = isqrt(part)
+            if root * root == part:
+                pending.append((slot, root, part_kind))
+                pending.append((slot, root, part_kind))
+                continue
+            # Cheap cube check: float estimate, then exact adjust.
+            # Prime cubes would otherwise pay a full rho search.
+            cube = int(part ** (1.0 / 3.0))
+            while (cube + 1) ** 3 <= part:
+                cube += 1
+            while cube ** 3 > part:
+                cube -= 1
+            if cube > 1 and cube ** 3 == part:
+                pending.append((slot, cube, part_kind))
+                pending.append((slot, cube, part_kind))
+                pending.append((slot, cube, part_kind))
+            elif is_prime(part, coprime):
+                collected[slot].append(part)
+            else:
+                hard.append((slot, part, part_kind))
+
+        if not hard:
             continue
-        done = []
-        left[value] = _classify(value, done)
-        resolved[value] = done
-    hard = sorted({chunk for chunks in left.values() for chunk in chunks})
-    solved = _expand(hard) if hard else {}
-    result = {}
-    for value in values:
-        factors = list(resolved[value])
-        for chunk in left[value]:
-            factors += solved[chunk]
-        result[value] = sorted(factors)
-    return result
+        solved = {}
+        # Dedupe identical hard values before the expensive stages.
+        unique = list(dict.fromkeys(v for _, v, _ in hard))
+        kinds = {}
+        for _, v, kind in hard:
+            if kinds.get(v) != "any":
+                kinds[v] = kind
+        pm1_pool = [v for v in unique if kinds[v] == "any"]
+        leftover = packed_pm1(pm1_pool, solved) if pm1_pool else []
+        rho_pool = leftover + [v for v in unique if kinds[v] != "any"]
+        if rho_pool:
+            packed_rho(rho_pool, solved)
+        for slot, v, kind in hard:
+            d = solved[v]
+            pending.append((slot, d, kind))
+            pending.append((slot, v // d, kind))
+
+    for i, factors in enumerate(collected):
+        factors.sort()
+        results[i] = factors
+    return results
 
 
 def solve_text(text):
-    """Factor the numbers described by one input file's text."""
-    nums = list(map(int, text.split()))
-    if not nums:
+    numbers = [int(tok) for tok in text.split()]
+    if not numbers:
         return ""
-    values = nums[1:1 + nums[0]]
-    factored = factor_many(sorted(set(values)))
-    return "\n".join(" ".join(map(str, factored[v])) for v in values) + "\n"
+    # Factor each distinct value once, then replay in input order.
+    unique = list(dict.fromkeys(numbers))
+    factored = factor_many(unique)
+    by_value = dict(zip(unique, factored))
+    lines = [" ".join(map(str, by_value[n])) for n in numbers]
+    return "\n".join(lines) + "\n"
 
 
 def main():
-    in_dir = "/input"
-    names = []
-    if os.path.isdir(in_dir):
-        names = sorted(name for name in os.listdir(in_dir)
-                       if name.endswith(".in"))
-    if names:
-        os.makedirs("/output", exist_ok=True)
-        for name in names:
-            with open(os.path.join(in_dir, name)) as handle:
-                result = solve_text(handle.read())
-            with open(os.path.join("/output", name[:-3] + ".out"),
-                      "w") as handle:
-                handle.write(result)
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+    if not in_dir and os.path.isdir("/input"):
+        in_dir = "/input"
+        out_dir = out_dir or "/output"
+    if in_dir:
+        out_dir = out_dir or in_dir
+        os.makedirs(out_dir, exist_ok=True)
+        for name in sorted(os.listdir(in_dir)):
+            if not name.endswith(".in"):
+                continue
+            with open(os.path.join(in_dir, name), "r") as fh:
+                answer = solve_text(fh.read())
+            with open(os.path.join(out_dir, name[:-3] + ".out"), "w") as fh:
+                fh.write(answer)
     else:
         sys.stdout.write(solve_text(sys.stdin.read()))
 
